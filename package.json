@@ -1,7 +1,7 @@
 {
   "name": "copycopy",
   "private": true,
-  "version": "2.1.1",
+  "version": "2.1.2",
   "type": "module",
   "description": "CopyCopy · 原生漫画桌面客户端",
   "scripts": {
