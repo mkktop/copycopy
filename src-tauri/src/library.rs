@@ -45,6 +45,34 @@ pub fn chapter_directory(
     Ok(resolved)
 }
 
+/// 旧版本把页序指纹写在章节目录里（`.copycopy.pages`）。
+/// 启动时迁进库并删掉原文件，保证章节目录里只有图片。返回清理的文件数。
+pub fn migrate_page_markers(root: &Path, db: &Database) -> usize {
+    let root_id = root.to_string_lossy().into_owned();
+    let Ok(chapters) = db.local_chapters(&root_id, None) else {
+        return 0;
+    };
+    let mut cleaned = 0;
+    for mut chapter in chapters {
+        if !std::fs::metadata(&chapter.directory).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let marker = Path::new(&chapter.directory).join(".copycopy.pages");
+        let Ok(bytes) = std::fs::read(&marker) else {
+            continue;
+        };
+        if chapter.pages_fingerprint.is_none() {
+            chapter.pages_fingerprint = Some(String::from_utf8_lossy(&bytes).into_owned());
+            if db.save_chapter(&root_id, &chapter).is_err() {
+                continue;
+            }
+        }
+        let _ = std::fs::remove_file(&marker);
+        cleaned += 1;
+    }
+    cleaned
+}
+
 /// 确定漫画目录：优先纯名字；旧格式（名字-hash）目录存在时改名迁移并同步 DB；
 /// 纯名字目录已被其他漫画占用时回退到"名字-hash"。
 fn ensure_comic_dir(root: &Path, comic: &Comic, db: &Database) -> Result<PathBuf, String> {
@@ -323,6 +351,7 @@ mod tests {
                 failed_pages: vec![],
                 complete: true,
                 pdf_path: None,
+                pages_fingerprint: None,
             },
         )
         .unwrap();
@@ -395,6 +424,7 @@ mod tests {
                 failed_pages: vec![],
                 complete: true,
                 pdf_path: Some(format!("{}.pdf", chapter_canon.to_string_lossy())),
+                pages_fingerprint: None,
             },
         )
         .unwrap();
@@ -427,6 +457,62 @@ mod tests {
         );
         let migrated = books[0].chapters.iter().find(|c| c.id == "h9").unwrap();
         assert!(Path::new(&migrated.directory).starts_with(&plain));
+    }
+
+    #[test]
+    fn migrates_legacy_page_markers_into_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("books");
+        let ch1 = root.join("漫画").join("第1话");
+        let ch2 = root.join("漫画").join("第2话");
+        std::fs::create_dir_all(&ch1).unwrap();
+        std::fs::create_dir_all(&ch2).unwrap();
+        std::fs::write(ch1.join(".copycopy.pages"), b"marker-fp").unwrap();
+        std::fs::write(ch2.join(".copycopy.pages"), b"ignored-fp").unwrap();
+        let db = Database::open(&temp.path().join("db.sqlite")).unwrap();
+        let root_str = std::fs::canonicalize(&root)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        db.save_comic(&comic("c", "漫画")).unwrap();
+        for (id, dir, fingerprint) in [
+            ("1", ch1.to_string_lossy().into_owned(), None),
+            (
+                "2",
+                ch2.to_string_lossy().into_owned(),
+                Some("db-fp".into()),
+            ),
+        ] {
+            db.save_chapter(
+                &root_str,
+                &LocalChapter {
+                    id: id.into(),
+                    comic_id: "c".into(),
+                    title: "标题".into(),
+                    index: 1,
+                    directory: dir,
+                    total: 1,
+                    page_count: 1,
+                    failed_pages: vec![],
+                    complete: true,
+                    pdf_path: None,
+                    pages_fingerprint: fingerprint,
+                },
+            )
+            .unwrap();
+        }
+        let cleaned = migrate_page_markers(Path::new(&root_str), &db);
+        assert_eq!(cleaned, 2, "两个指纹文件都应被清理");
+        assert!(!ch1.join(".copycopy.pages").exists());
+        assert!(!ch2.join(".copycopy.pages").exists());
+        let first = db.local_chapter(&root_str, "c", "1").unwrap().unwrap();
+        assert_eq!(first.pages_fingerprint.as_deref(), Some("marker-fp"));
+        let second = db.local_chapter(&root_str, "c", "2").unwrap().unwrap();
+        assert_eq!(
+            second.pages_fingerprint.as_deref(),
+            Some("db-fp"),
+            "库里已有指纹时不被标记文件覆盖"
+        );
     }
 
     #[test]

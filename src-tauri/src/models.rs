@@ -158,6 +158,9 @@ pub struct LocalChapter {
     pub failed_pages: Vec<u64>,
     pub complete: bool,
     pub pdf_path: Option<String>,
+    /// 页 URL 顺序指纹：存在库里而不是章节目录，保证章节目录里只有图片。
+    #[serde(default)]
+    pub pages_fingerprint: Option<String>,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

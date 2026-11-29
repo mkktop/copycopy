@@ -449,28 +449,89 @@ impl DownloadManager {
         let total = pages.urls.len() as u64;
         self.update(&task.id, move |t| t.total = total).await?;
 
-        // 页序指纹：把本轮 URL 顺序写入章节目录（.copycopy.pages）。
-        // 续下时若指纹变了（站点重排 words），清空该章已有图片重下，避免旧页被当作新序号复用导致错页。
+        // 页序指纹：站点重排 words 时 URL 顺序会变，旧图按序号复用会错页。
+        // 指纹存在章节库记录里（不再往章节目录写 .copycopy.pages，目录里只留图片）；
+        // 旧版本写在目录里的 .copycopy.pages 会被读进库并删除。
         let fingerprint = page_fingerprint(&pages.urls);
+        let root_id = root.to_string_lossy().into_owned();
+        let existing = {
+            let db = self.db.clone();
+            let rid = root_id.clone();
+            let cid = task.comic.id.clone();
+            let chid = task.chapter.id.clone();
+            tauri::async_runtime::spawn_blocking(move || db.local_chapter(&rid, &cid, &chid))
+                .await
+                .map_err(|e| e.to_string())??
+        };
+        let existing_pdf = existing
+            .as_ref()
+            .and_then(|c| c.pdf_path.clone())
+            .filter(|p| storage::inside(&root, Path::new(p), false).is_ok());
         let marker = dir.join(".copycopy.pages");
-        if let Ok(previous) = tokio::fs::read(&marker).await {
-            if previous != fingerprint.as_bytes() {
-                if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
-                    while let Ok(Some(entry)) = entries.next_entry().await {
-                        let p = entry.path();
-                        if p.is_file()
-                            && p.extension().is_some_and(|e| {
-                                ["jpg", "jpeg", "png", "webp", "gif", "bmp"]
-                                    .contains(&e.to_string_lossy().to_ascii_lowercase().as_str())
-                            })
-                        {
-                            let _ = tokio::fs::remove_file(p).await;
-                        }
+        let legacy = tokio::fs::read(&marker).await.ok();
+        let previous = existing
+            .as_ref()
+            .and_then(|c| c.pages_fingerprint.clone())
+            .or_else(|| {
+                legacy
+                    .as_ref()
+                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+            });
+        // 只在确有旧指纹且不一致时清空重下；没有指纹的旧记录不动已有图片。
+        if previous.is_some() && previous.as_deref() != Some(fingerprint.as_str()) {
+            if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
+                while let Ok(Some(entry)) = entries.next_entry().await {
+                    let p = entry.path();
+                    if p.is_file()
+                        && p.extension().is_some_and(|e| {
+                            ["jpg", "jpeg", "png", "webp", "gif", "bmp"]
+                                .contains(&e.to_string_lossy().to_ascii_lowercase().as_str())
+                        })
+                    {
+                        let _ = tokio::fs::remove_file(p).await;
                     }
                 }
             }
         }
-        let _ = tokio::fs::write(&marker, fingerprint.as_bytes()).await;
+        // 指纹与章节基础信息立即落库：强退/崩溃后书库可见、可续下，指纹不丢；
+        // 已有记录只更新指纹和 total，不动完成状态与 pdf_path。
+        {
+            let mut record = existing.unwrap_or_else(|| LocalChapter {
+                id: task.chapter.id.clone(),
+                comic_id: task.comic.id.clone(),
+                title: task.chapter.title.clone(),
+                index: task.chapter.index,
+                directory: task.directory.clone(),
+                total,
+                page_count: 0,
+                failed_pages: Vec::new(),
+                complete: false,
+                pdf_path: None,
+                pages_fingerprint: None,
+            });
+            record.total = total;
+            record.pages_fingerprint = Some(fingerprint.clone());
+            let db = self.db.clone();
+            let rid = root_id.clone();
+            tauri::async_runtime::spawn_blocking(move || db.save_chapter(&rid, &record))
+                .await
+                .map_err(|e| e.to_string())??;
+        }
+        if legacy.is_some() {
+            let _ = tokio::fs::remove_file(&marker).await;
+        }
+        // 清掉强退/崩溃遗留的 .part-* 临时写入文件，目录里只留完整图片
+        if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let p = entry.path();
+                if p.is_file()
+                    && p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().contains(".part-"))
+                {
+                    let _ = tokio::fs::remove_file(p).await;
+                }
+            }
+        }
 
         // 页下载按当前设置分批并发；每批结束重读一次设置，运行中调整并发度下一批即生效。
         let urls = pages.urls;
@@ -526,19 +587,6 @@ impl DownloadManager {
             .into_iter()
             .find(|t| t.id == task.id)
             .ok_or("下载任务已移除")?;
-        let root_id = root.to_string_lossy().into_owned();
-        // 保留已有的 pdf_path：重新下载/取消不该抹掉用户手动导出的 PDF
-        let existing_pdf = {
-            let db = self.db.clone();
-            let rid = root_id.clone();
-            let cid = task.comic.id.clone();
-            let chid = task.chapter.id.clone();
-            tauri::async_runtime::spawn_blocking(move || db.local_chapter(&rid, &cid, &chid))
-                .await
-                .map_err(|e| e.to_string())??
-                .and_then(|c| c.pdf_path)
-                .filter(|p| storage::inside(&root, Path::new(p), false).is_ok())
-        };
         // 取消时按磁盘实际缺页计算 failed_pages：已落盘的页不算失败，补齐时只重下缺的页。
         let mut failed = current.failed_pages.clone();
         let mut page_count = (current.completed + current.skipped) as usize;
@@ -580,6 +628,7 @@ impl DownloadManager {
             complete: !canceled && failed.is_empty() && page_count >= total as usize,
             failed_pages: failed,
             pdf_path: existing_pdf,
+            pages_fingerprint: Some(fingerprint),
         };
         if !canceled && chapter.complete && settings.export_pdf_after_download {
             self.update(&task.id, |t| t.error = Some("正在生成 PDF…".into()))
@@ -821,6 +870,22 @@ mod tests {
         wait(&manager).await;
         assert_eq!(manager.snapshot().tasks.len(), 1);
         assert_eq!(manager.snapshot().tasks[0].status, "done");
+        // 页序指纹在库里，章节目录里只有图片
+        let record = db
+            .local_chapter(&root.to_string_lossy(), "test", "ch1")
+            .unwrap()
+            .unwrap();
+        assert!(record.pages_fingerprint.is_some());
+        let chapter_names: Vec<String> = std::fs::read_dir(&record.directory)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            chapter_names
+                .iter()
+                .all(|n| n.ends_with(".jpg") || n.ends_with(".png")),
+            "章节目录里应只有图片：{chapter_names:?}"
+        );
         let pages = library::files(&db, &root, "test", "ch1").unwrap();
         for (index, path) in pages.iter().enumerate() {
             assert_eq!(image::image_dimensions(path).unwrap().0, 101 + index as u32);
@@ -944,6 +1009,129 @@ mod tests {
             !books[0].chapters[0].failed_pages.is_empty(),
             "缺页应被记录以便补齐"
         );
+        // 章节目录里只有图片：页序指纹在库不在目录（取消时也要保留指纹）
+        let record = db
+            .local_chapter(&root.to_string_lossy(), "test", "ch1")
+            .unwrap()
+            .unwrap();
+        assert!(
+            record.pages_fingerprint.is_some(),
+            "取消的章节也应保留页序指纹"
+        );
+        let names: Vec<String> = std::fs::read_dir(&record.directory)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|n| n != ".copycopy.pages"),
+            "章节目录不应出现指纹文件：{names:?}"
+        );
+    }
+
+    /// 站点重排 words 后指纹变化：重下同一章按库里指纹清空旧图重下，目录里始终只有图片。
+    #[tokio::test]
+    async fn words_reorder_clears_images_by_db_fingerprint() {
+        async fn mount_fixtures(server: &MockServer, words: serde_json::Value) {
+            // reset 保证切换 words 时不依赖 mock 的命中顺序
+            server.reset().await;
+            for (index, width) in [(1, 101), (2, 102)] {
+                let mut bytes = Vec::new();
+                let image = image::RgbImage::from_pixel(width, 180, image::Rgb([100, 120, 130]));
+                image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+                    .encode_image(&image)
+                    .unwrap();
+                Mock::given(method("GET"))
+                    .and(path(format!("/{index}.jpg")))
+                    .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+                    .mount(server)
+                    .await;
+            }
+            Mock::given(method("GET"))
+                .and(path("/api/v3/comic/test/chapter2/ch1"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"code":200,"results":{
+                        "chapter":{"contents":[{"url":"/1.jpg"},{"url":"/2.jpg"}],"words":words},
+                        "comic":{"name":"test"}}}),
+                ))
+                .mount(server)
+                .await;
+        }
+        let server = MockServer::start().await;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("books");
+        std::fs::create_dir(&root).unwrap();
+        let settings = Settings {
+            download_directory: root.to_string_lossy().into_owned(),
+            chapter_delay_min: 0,
+            chapter_delay_max: 0,
+            ..Default::default()
+        };
+        let db = Arc::new(Database::open(&temp.path().join("db.sqlite")).unwrap());
+        let manager = DownloadManager::new(
+            db.clone(),
+            MangaClient::with_base(&server.uri(), Some(String::new())).unwrap(),
+            Arc::new(RwLock::new(settings)),
+            Arc::new(PdfManager::new()),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+        let item = DownloadRequest {
+            comic: Comic {
+                id: "test".into(),
+                title: "test".into(),
+                ..Default::default()
+            },
+            chapter: Chapter {
+                id: "ch1".into(),
+                title: "第1话".into(),
+                index: 1,
+                ..Default::default()
+            },
+        };
+        mount_fixtures(&server, serde_json::json!([0, 1])).await;
+        manager.enqueue(vec![item.clone()]).unwrap();
+        wait(&manager).await;
+        let record = db
+            .local_chapter(&root.to_string_lossy(), "test", "ch1")
+            .unwrap()
+            .unwrap();
+        let dir = PathBuf::from(record.directory.clone());
+        let first = record.pages_fingerprint.clone().expect("首次下载应存指纹");
+        assert_eq!(
+            image::image_dimensions(dir.join("0001.jpg")).unwrap().0,
+            101
+        );
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["0001.jpg", "0002.jpg"]);
+        // 站点重排 words：重置 mock 后按新顺序重挂
+        mount_fixtures(&server, serde_json::json!([1, 0])).await;
+        manager.action("clearFinished", None).unwrap();
+        manager.enqueue(vec![item]).unwrap();
+        wait(&manager).await;
+        let record = db
+            .local_chapter(&root.to_string_lossy(), "test", "ch1")
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            record.pages_fingerprint.as_deref(),
+            Some(first.as_str()),
+            "重排后指纹必须更新"
+        );
+        assert!(
+            record.complete,
+            "重排重下后章节应重新完成：{:?}",
+            record.failed_pages
+        );
+        assert_eq!(
+            image::image_dimensions(dir.join("0001.jpg")).unwrap().0,
+            102,
+            "清空重下后 0001 应是新顺序的第一张"
+        );
+        assert!(!dir.join(".copycopy.pages").exists());
     }
 
     /// WebP/BMP/GIF 页应无损转成 PNG 落盘（库里只留 JPG/PNG 两种格式）。

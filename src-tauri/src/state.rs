@@ -2,6 +2,7 @@ use crate::{
     api::{self, MangaClient},
     db::Database,
     download::DownloadManager,
+    library,
     models::*,
     pdf::PdfManager,
 };
@@ -185,6 +186,16 @@ impl AppState {
     }
     pub fn start_background(self: &Arc<Self>) {
         self.downloads.start();
+        // 旧版本把页序指纹写在章节目录里（.copycopy.pages），启动时迁进库并删掉原文件
+        {
+            let state = self.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let cleaned = library::migrate_page_markers(&state.root(), &state.db);
+                if cleaned > 0 {
+                    log::info!("已把 {cleaned} 个章节的页序指纹迁入数据库");
+                }
+            });
+        }
         let state = self.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_secs(3)).await;

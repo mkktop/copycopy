@@ -304,6 +304,7 @@ mod tests {
                 failed_pages: vec![],
                 complete: true,
                 pdf_path: Some("old/comic/ch1.pdf".into()),
+                pages_fingerprint: None,
             },
         )
         .unwrap();
